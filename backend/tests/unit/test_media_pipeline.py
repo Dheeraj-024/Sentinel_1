@@ -101,10 +101,46 @@ def test_video_streams_and_resizes_long_edge_to_960(tmp_path: Path):
     assert max(first.width, first.height) == 960
     assert first.width == 960
     assert first.height == 540
-    assert first.timestamp_method == "PTS"
+    assert first.timestamp_method == "CV2_POS_MSEC"
     # Timestamps must be strictly non-decreasing
     times = [f.media_time_seconds for f in frames]
     assert times == sorted(times)
+    assert meta.decoder_backend is not None
+
+
+def test_duplicate_or_non_monotonic_pos_msec_falls_back_strictly_increasing(tmp_path: Path):
+    video = _create_video(tmp_path / "dup_pts.mp4", width=320, height=240, frames=6, fps=10.0)
+    real_cap_cls = cv2.VideoCapture
+    fake_msec = [0.0, 100.0, 100.0, 50.0, 200.0, 250.0]
+
+    class _DupPtsCap:
+        def __init__(self, path):
+            self._cap = real_cap_cls(path)
+            self._i = -1
+
+        def isOpened(self):
+            return self._cap.isOpened()
+
+        def read(self):
+            self._i += 1
+            return self._cap.read()
+
+        def get(self, prop):
+            if prop == cv2.CAP_PROP_POS_MSEC:
+                return fake_msec[min(self._i, len(fake_msec) - 1)]
+            return self._cap.get(prop)
+
+        def release(self):
+            self._cap.release()
+
+    with patch("backend.media.video_decoder.cv2.VideoCapture", _DupPtsCap):
+        frames = list(iter_sampled_frames(video, sample_fps=10.0, max_long_edge=960))
+
+    times = [f.media_time_seconds for f in frames]
+    assert times == sorted(times)
+    assert len(times) == len(set(times))  # strictly increasing
+    assert frames[2].timestamp_method == "ESTIMATED_FPS"
+    assert frames[3].timestamp_method == "ESTIMATED_FPS"
 
 
 def test_missing_pts_falls_back_to_estimated_fps(tmp_path: Path):

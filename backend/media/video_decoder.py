@@ -1,7 +1,22 @@
-"""Streaming video/image decoder with PTS-preferred timestamps and safe resizing."""
+"""Streaming video/image decoder with timestamp tracking and safe resizing.
+
+Uses OpenCV's ``cv2.VideoCapture`` as the sole decoding backend to avoid loading
+both PyAV and OpenCV FFmpeg/libavdevice dylibs in the same macOS process (which
+emits duplicate Objective-C class warnings).
+
+Timestamp semantics:
+- ``CV2_POS_MSEC``: Derived from ``CAP_PROP_POS_MSEC`` (FFmpeg-backed elapsed
+  media time). Empirically matches container PTS on tested CFR/VFR files, but
+  is not guaranteed to be raw stream PTS across all codecs/backends.
+- ``ESTIMATED_FPS``: Fallback computed from ``frame_index / nominal_fps`` when
+  ``CAP_PROP_POS_MSEC`` is missing, non-finite, zero after frame 0, or
+  non-monotonic.
+- ``SINGLE_IMAGE``: Fixed ``0.0`` timestamp for single-image inputs.
+"""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
@@ -25,6 +40,7 @@ class MediaMetadata:
     duration_seconds: Optional[float]
     is_image: bool
     timestamp_method: str
+    decoder_backend: Optional[str] = None
 
 
 @dataclass
@@ -32,7 +48,7 @@ class SampledFrame:
     frame_index: int
     sample_index: int
     media_time_seconds: float
-    timestamp_method: str  # "PTS" | "ESTIMATED_FPS" | "SINGLE_IMAGE"
+    timestamp_method: str  # "CV2_POS_MSEC" | "ESTIMATED_FPS" | "SINGLE_IMAGE"
     original_width: int
     original_height: int
     width: int
@@ -89,6 +105,7 @@ def probe_media(path: str | Path) -> MediaMetadata:
         if w <= 0 or h <= 0:
             raise InvalidMediaError(f"Video has invalid frame dimensions ({w}x{h}).")
         duration = round(total_frames / fps, 3) if (fps > 0 and total_frames > 0) else None
+        backend_name = cap.getBackendName() if hasattr(cap, "getBackendName") else None
         return MediaMetadata(
             width=w,
             height=h,
@@ -96,7 +113,8 @@ def probe_media(path: str | Path) -> MediaMetadata:
             total_frames=total_frames if total_frames > 0 else None,
             duration_seconds=duration,
             is_image=False,
-            timestamp_method="PTS",
+            timestamp_method="CV2_POS_MSEC",
+            decoder_backend=backend_name,
         )
     finally:
         cap.release()
@@ -141,11 +159,12 @@ def iter_sampled_frames(
         nominal_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         effective_fps = nominal_fps if nominal_fps > 0 else 30.0
         target_fps = sample_fps if sample_fps > 0 else 8.0
-        stride = max(1, int(round(effective_fps / target_fps)))
+        min_interval = 1.0 / target_fps
 
         frame_index = 0
         sample_index = 0
         last_timestamp: Optional[float] = None
+        last_sampled_time: Optional[float] = None
 
         while True:
             ok, frame = cap.read()
@@ -153,17 +172,21 @@ def iter_sampled_frames(
                 break
 
             pos_msec = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
-            if frame_index == 0 and pos_msec >= 0.0:
+            pos_valid = math.isfinite(pos_msec) and (
+                (frame_index == 0 and pos_msec >= 0.0)
+                or (
+                    pos_msec > 0.0
+                    and (last_timestamp is None or (pos_msec / 1000.0) > last_timestamp)
+                )
+            )
+            if pos_valid:
                 media_time = pos_msec / 1000.0
-                ts_method = "PTS"
-            elif pos_msec > 0.0 and (last_timestamp is None or (pos_msec / 1000.0) > last_timestamp):
-                media_time = pos_msec / 1000.0
-                ts_method = "PTS"
+                ts_method = "CV2_POS_MSEC"
             else:
                 media_time = frame_index / effective_fps
                 ts_method = "ESTIMATED_FPS"
 
-            if last_timestamp is not None and media_time < last_timestamp:
+            if last_timestamp is not None and media_time <= last_timestamp:
                 media_time = last_timestamp + (1.0 / effective_fps)
                 ts_method = "ESTIMATED_FPS"
 
@@ -172,7 +195,7 @@ def iter_sampled_frames(
 
             last_timestamp = media_time
 
-            if frame_index % stride == 0:
+            if last_sampled_time is None or (media_time - last_sampled_time) >= (min_interval - 1e-6):
                 orig_h, orig_w = frame.shape[:2]
                 resized = resize_long_edge(frame, max_long_edge)
                 h, w = resized.shape[:2]
@@ -187,6 +210,7 @@ def iter_sampled_frames(
                     height=h,
                     frame=resized,
                 )
+                last_sampled_time = media_time
                 sample_index += 1
 
             frame_index += 1
